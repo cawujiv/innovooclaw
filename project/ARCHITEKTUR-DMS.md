@@ -1,7 +1,7 @@
 # Architekturplan: Schlankes Dokumentenmanagementsystem (DMS) mit Docling + Mini-LLM
 
 **Zielplattform:** Linux Mint 22.3, 8 GB RAM, lokaler Betrieb (keine Cloud)
-**Stand:** 09.12.2026 (v1.1: ergänzt um Einbindung in das KaaS-Konzept „Team P“, siehe Kapitel 10 · v1.2: Zielrechner 8 GB / Linux Mint 22.3 · v1.3: Ablage in Google Drive)
+**Stand:** 09.12.2026 (v1.1: ergänzt um Einbindung in das KaaS-Konzept „Team P“, siehe Kapitel 10 · v1.2: Zielrechner 8 GB / Linux Mint 22.3 · v1.3: Ablage in Apple iCloud Drive)
 **Quellen:** eigene Anforderungen · „Team P KaaS – Konzeptübersicht 1.0“ (26.03.2026) · „Wissens-as-a-Service (KaaS) – Architektur für kommerzielles LLM-Produkt“
 
 ---
@@ -10,7 +10,7 @@
 
 | # | Anforderung | Umsetzung |
 |---|---|---|
-| A1 | Zentrale Dateiablage in **Google Drive** auslesen | rclone-Spiegel (nur lesend) + periodischer Scanner |
+| A1 | Zentrale Dateiablage in **Apple iCloud Drive** auslesen | lokaler Spiegel (rclone oder Mac-Brücke) + periodischer Scanner |
 | A2 | Altbestand: `.doc`, `.docx`, `.pdf` | LibreOffice (nur `.doc` → `.docx`), danach Docling |
 | A3 | Konvertierung nach Markdown via **Docling** | Docling, ressourcenschonend konfiguriert |
 | A4 | Verarbeitung durch ein **Mini-LLM**, Original muss später wieder aufrufbar sein | Klein-LLM für Metadaten/Kategorien + Embeddings; jeder Datensatz verweist per Pfad + SHA-256 auf das Original |
@@ -50,7 +50,7 @@ Mit 8 GB ist die Architektur **komfortabel** betreibbar: OCR für Scans, Tabelle
 
 ```
  ┌───────────────────────────────┐
- │ Zentrale Ablage (Google Drive)│   rclone sync, nur lesend → /srv/dms/ablage
+ │ Zentrale Ablage (iCloud Drive)│   Spiegel iCloud → lokal: /srv/dms/ablage
  └──────────────┬────────────────┘
                 │ 1. Scan (Polling, mtime + SHA-256)
                 ▼
@@ -90,38 +90,36 @@ Mit 8 GB ist die Architektur **komfortabel** betreibbar: OCR für Scans, Tabelle
 
 ## 4. Komponenten im Detail
 
-### 4.1 Anbindung der zentralen Ablage (Google Drive)
+### 4.1 Anbindung der zentralen Ablage (Apple iCloud Drive)
 
-Die zentrale Ablage liegt in **Google Drive**. Google bietet keinen offiziellen Drive-Client für Linux. Die Anbindung erfolgt deshalb mit **rclone** (Open Source, in den Mint-Paketquellen, aktuelle Version über rclone.org).
+Die zentrale Ablage liegt in **Apple iCloud Drive**. Apple bietet **keinen Linux-Client** und keine offizielle Programmierschnittstelle für iCloud Drive. Das ist der technisch schwächste Punkt der Architektur. Deshalb liest das DMS nie direkt aus iCloud, sondern immer aus einem **lokalen Spiegel** (`/srv/dms/ablage`). Wie dieser Spiegel befüllt wird, ist austauschbar:
 
-**Empfohlene Betriebsart: lokaler Spiegel statt direktem Mount**
-- `rclone sync gdrive:Ablage /srv/dms/ablage` als **Einbahnstraße** Drive → lokal, zeitgesteuert per systemd-Timer (z. B. alle 15 min).
-- Das DMS liest ausschließlich den lokalen Spiegel. Das ist schnell (Prüfsummen ohne Netzzugriff), funktioniert auch bei Internetausfall und belastet keine Drive-API-Kontingente beim Indexieren.
-- Google-Zugriff mit Scope **`drive.readonly`**: Das DMS kann in Drive technisch nichts ändern oder löschen.
-- Platzbedarf: Größe der Ablage auf der lokalen Platte (bei Bedarf per `--include`/`--exclude` auf relevante Ordner begrenzen).
-- Alternative `rclone mount --read-only --vfs-cache-mode full`: spart Platz, ist aber langsamer und störanfälliger beim Massen-Indexieren. Nur sinnvoll, wenn die Platte für einen Spiegel nicht reicht.
+| Variante | Funktionsweise | Pro | Contra |
+|---|---|---|---|
+| **A – rclone, iCloud-Drive-Backend** | `rclone sync icloud:Ablage /srv/dms/ablage` per systemd-Timer, Einbahnstraße iCloud → lokal | läuft direkt auf dem Linux-Rechner, kein Zweitgerät | inoffizielle Schnittstelle (kann bei Änderungen durch Apple brechen); Anmeldung mit Apple-ID + Zwei-Faktor-Code, die **regelmäßig erneuert** werden muss; **„Erweiterter Datenschutz“ (Advanced Data Protection) muss aus** und **„Auf iCloud-Daten im Web zugreifen“ an** sein; kein reiner Lesezugang möglich |
+| **B – Mac oder Windows-PC als Brücke** | Ein vorhandener Mac (oder PC mit „iCloud für Windows“) synchronisiert iCloud Drive offiziell und gibt den Ordner per **Syncthing** oder SMB nur lesend an den Linux-Rechner weiter | offizieller Apple-Client, stabil, kein Token-Ablauf | Zweitgerät muss laufen; auf dem Mac „Mac-Speicher optimieren“ für den Ordner abschalten bzw. „Immer heruntergeladen lassen“, sonst liegen nur Platzhalter vor |
+| **C – Ablage umziehen** | Zentrale Ablage auf Nextcloud, NAS oder einen Cloud-Speicher mit stabiler Linux-Anbindung verlegen | dauerhaft wartungsarm, echter Nur-Lese-Zugang möglich | Umstellung der Arbeitsweise aller Nutzer |
 
-**Stabile Dokumentidentität über die Drive-Datei-ID**
-- Bei jedem Sync-Lauf schreibt `rclone lsjson -R --hash` eine Liste mit **Drive-ID, Pfad, Änderungszeit, Größe und MD5** (von Google geliefert, ohne Download).
-- Das DMS verknüpft jedes Dokument mit seiner **Drive-ID**. Umbenennen oder Verschieben in Drive ändert die ID nicht. Damit ist die Wiedererkennung zuverlässiger als über Pfad oder Hash allein.
-- Änderungserkennung: Drive-ID + MD5 aus der Liste; zusätzlich SHA-256 des lokalen Spiegels als Prüfsumme im DMS.
-- Gleichnamige Dateien im selben Ordner (in Drive erlaubt) werden über die ID sauber unterschieden.
+**Empfehlung:** Pilot mit **Variante A**. Für den Dauerbetrieb **Variante B**, falls ein Mac vorhanden ist, sonst mittelfristig **Variante C**. Das DMS selbst ändert sich dabei nicht, weil es nur den lokalen Spiegel kennt.
 
-**Besonderheiten von Google Drive**
-- **Native Google-Dokumente** (Google Docs/Sheets) sind keine echten Dateien. rclone exportiert sie beim Sync als `.docx` (Docs) bzw. `.pdf` (übrige) (`--drive-export-formats docx,pdf`). Für sie liefert Google keinen MD5. Die Änderungserkennung läuft dort über Änderungszeit + Drive-ID.
-- **Geteilte Ablagen (Shared Drives)** und für Sie freigegebene Ordner müssen in der rclone-Konfiguration ausdrücklich angegeben werden (`team_drive` bzw. `--drive-shared-with-me`).
-- **Verknüpfungen (Shortcuts)** werden standardmäßig nicht verfolgt (`--drive-skip-shortcuts`), um Doppelungen zu vermeiden.
-- **Papierkorb** in Drive: Dateien dort gelten für das DMS als gelöscht → Status „Original fehlt“.
-- **Eigene Google-Client-ID** für rclone anlegen (Google Cloud Console, kostenlos). Die eingebaute Client-ID teilen sich alle rclone-Nutzer weltweit, was zu Drosselungen führen kann.
+> Hinweis: Die Angaben zu Variante A (Voraussetzungen, Erneuerungsintervall der Anmeldung, Funktionsumfang) beruhen auf dem Kenntnisstand zum iCloud-Backend von rclone (ab Version 1.69) und sind vor der Einführung im Pilot zu prüfen. Die Linux-Mint-Paketquellen enthalten ggf. eine ältere rclone-Version; aktuelle Version über rclone.org installieren.
 
-**Weitere Regeln**
-- Include/Exclude-Muster (z. B. `~$*.docx`, `desktop.ini`, Ordner `Archiv_alt/`).
-- **Sicherheitsbremse:** Meldet ein Sync-Lauf mehr als z. B. 10 % gelöschte Dateien, wird der Lauf angehalten und eine Benachrichtigung verschickt (`rclone sync --max-delete`). Das schützt vor versehentlichem Massenlöschen durch einen fehlerhaften Sync.
+**Dokumentidentität und Änderungserkennung**
+- iCloud liefert über rclone keine verlässlichen Prüfsummen. Maßgeblich ist deshalb die **SHA-256-Prüfsumme der Datei im lokalen Spiegel** (zweistufig: erst Änderungszeit + Größe, nur bei Abweichung SHA-256).
+- **Verschiebe-/Umbenennungs-Erkennung:** gleicher Hash, neuer Pfad → nur Pfad aktualisieren, keine Neuverarbeitung.
+- Bereits indexierte Dokumente werden dadurch nie doppelt verarbeitet; ein Verschieben in ein „Erledigt“-Verzeichnis ist nicht nötig.
+
+**Besonderheiten von iCloud Drive**
+- **Pages/Numbers/Keynote-Dateien** sind Apple-Formate, die Docling nicht liest. Sie werden ausgeschlossen und im Status als „nicht unterstütztes Format“ gelistet (Umwandlung nach `.docx`/`.pdf` ggf. auf dem Mac per Stapelexport).
+- macOS-Hilfsdateien ausschließen: `.DS_Store`, `._*`, `*.icloud` (Platzhalter), `~$*.docx`.
+- **Sicherheitsbremse:** Meldet ein Sync-Lauf mehr als z. B. 10 % gelöschte Dateien, wird der Lauf angehalten und eine Benachrichtigung verschickt (`rclone sync --max-delete`). Das schützt vor Massenlöschung, wenn iCloud wegen einer abgelaufenen Anmeldung eine leere Liste liefert.
+- **Ablauf der Anmeldung** (Variante A): Der Health-Check erkennt fehlgeschlagene Sync-Läufe und schickt eine Benachrichtigung „iCloud-Anmeldung erneuern“. Bis dahin arbeitet das DMS mit dem letzten Spiegelstand weiter.
+- Da bei Variante A kein Nur-Lese-Zugang möglich ist, verwendet das DMS **ausschließlich `rclone sync` in Richtung lokal** und nie Befehle, die nach iCloud schreiben. Die rclone-Konfiguration enthält den Zugang zum gesamten Apple-Konto und ist **wie ein Passwort zu schützen** (Dateirechte 600, nur Dienstbenutzer).
 
 **Umzug auf einen neuen Rechner**
-- rclone installieren und die Konfiguration übernehmen: entweder `~/.config/rclone/rclone.conf` kopieren (enthält den Zugriffstoken, **wie ein Passwort behandeln**) oder mit `rclone config` einmal neu bei Google anmelden.
-- **DMS-Datenbank aus dem Backup zurückspielen** → keine Neuindexierung nötig. Weil Dokumente über die Drive-ID verknüpft sind, spielt es keine Rolle, ob der lokale Pfad auf dem neuen Rechner anders heißt.
-- Bereits manuell eingerichtete Drive-Anbindungen auf dem Altrechner (z. B. GNOME-Online-Konten, google-drive-ocamlfuse) werden nicht übernommen, sondern durch die rclone-Konfiguration ersetzt. So ist die Einrichtung reproduzierbar und per Skript wiederholbar.
+- rclone (aktuelle Version) installieren und mit `rclone config` neu bei iCloud anmelden (Apple-ID + Zwei-Faktor-Code). Ein Kopieren der alten Konfiguration ist möglich, die gespeicherte Anmeldung kann aber bereits abgelaufen sein. Die Neuanmeldung ist der sicherere Weg.
+- **DMS-Datenbank und Spiegelordner aus dem Backup zurückspielen** → keine Neuindexierung. Fehlt der Spiegel, wird er neu heruntergeladen; über die SHA-256-Prüfsummen erkennt das DMS die Dateien wieder und verarbeitet sie nicht erneut.
+- Eine manuell eingerichtete iCloud-Anbindung des Altrechners wird nicht übernommen, sondern durch ein Einrichtungsskript ersetzt, damit die Installation reproduzierbar ist.
 
 ### 4.2 Konvertierung (Docling)
 - **`.docx`** → Docling `DocxBackend` (rein parserbasiert, kein ML-Modell, schnell, wenig RAM).
@@ -156,7 +154,7 @@ Jeder Datensatz enthält:
 - `md_path` (Markdown-Cache), Seiten-/Abschnittsbezug je Chunk (Docling liefert Seitenzahl und Überschriften-Hierarchie),
 - Versionshistorie (bei geänderter Datei: neue Version, alte bleibt referenzierbar).
 
-„Original öffnen“ in der App = Auslieferung der Originaldatei über `/doc/<id>/original` (aus dem lokalen Spiegel), zusätzlich Link „In Google Drive öffnen“ über die Drive-ID, bei PDFs direkt mit Sprung auf die Fundstelle (`#page=N`). Ist die Datei nicht mehr auffindbar, sucht der Scanner sie über Drive-ID bzw. Hash an neuem Ort; sonst Status „Original fehlt“ + Benachrichtigung.
+„Original öffnen“ in der App = Auslieferung der Originaldatei über `/doc/<id>/original` (aus dem lokalen Spiegel), bei PDFs direkt mit Sprung auf die Fundstelle (`#page=N`). Ist die Datei nicht mehr auffindbar, sucht der Scanner sie über den Hash an neuem Ort; sonst Status „Original fehlt“ + Benachrichtigung.
 
 ### 4.5 Datenhaltung (SQLite, eine Datei)
 ```
@@ -176,7 +174,7 @@ jobs        (id, doc_id, phase, status, attempts, error, started, finished)
 events      (id, level, source, message, doc_id, ts)  -- Fehler/Info-Protokoll
 settings    (key, value, updated_at)
 ```
-Backup: nächtlich `sqlite3 .backup` + Markdown-Cache per `rclone copy` in einen separaten Drive-Ordner `DMS-Backup` (eigener Zugang mit Schreibrecht, getrennt vom Lesezugang der Ablage).
+Backup: nächtlich `sqlite3 .backup` + Markdown-Cache auf eine externe USB-Platte bzw. ein NAS (bewusst nicht nach iCloud, damit der iCloud-Zugang nie schreibend genutzt wird).
 
 ### 4.6 Suche (A6)
 - **Hybrid-Suche:** BM25 aus FTS5 (exakte Begriffe, Aktenzeichen, Rechnungsnummern) + Vektor-Suche (Bedeutung) → Zusammenführung per **Reciprocal Rank Fusion**.
@@ -202,7 +200,7 @@ Zusätzlich die Seite **„Status & Fehler“**: Warteschlange, laufender Job, F
 ### 4.8 Benachrichtigung & Fehler
 - Zentraler `Notifier` mit Ereignis-Typen und Schweregrad; Kanäle per Einstellung.
 - Bündelung (kein Mail-Sturm): Fehler sammeln → max. 1 Mail/Stunde + Tagesbericht.
-- Health-Check: freier Speicher, freier Plattenplatz, Google Drive erreichbar, rclone-Token gültig, letzter Sync erfolgreich, Modell-Datei vorhanden → Warnung bei Problemen.
+- Health-Check: freier Speicher, freier Plattenplatz, iCloud-Sync erfolgreich (Anmeldung gültig), Alter des letzten Spiegelstands, Modell-Datei vorhanden → Warnung bei Problemen.
 
 ---
 
@@ -239,7 +237,7 @@ Zusätzlich die Seite **„Status & Fehler“**: Warteschlange, laufender Job, F
 
 | Phase | Inhalt | Ergebnis | Aufwand |
 |---|---|---|---|
-| **1 – Fundament** | rclone-Spiegel von Google Drive, Scanner, SQLite-Schema, Docling-Konvertierung DOCX/PDF/DOC, FTS5-Volltextsuche, minimale Web-Suche mit „Original öffnen“ | durchsuchbarer Altbestand | 1–2 Wochen |
+| **1 – Fundament** | lokaler Spiegel von iCloud Drive (Variante A oder B), Scanner, SQLite-Schema, Docling-Konvertierung DOCX/PDF/DOC, FTS5-Volltextsuche, minimale Web-Suche mit „Original öffnen“ | durchsuchbarer Altbestand | 1–2 Wochen |
 | **2 – Bedienung** | Einstellungsmaske, Status-/Fehlerseite, Notifier (Mail/ntfy), Retry/Quarantäne, Backup | betriebsfähig | 1 Woche |
 | **3 – KI** | Embeddings + Hybrid-Suche, Mini-LLM für Kategorie/Tags/Zusammenfassung, Bestätigungs-Workflow | semantische Suche, Auto-Kategorisierung | 1–2 Wochen |
 | **4 – Ausbau** | OCR-Pfad, RAG-Fragefunktion mit Quellen, Versionierung, Benutzer-Login | Komfort | nach Bedarf |
@@ -255,8 +253,8 @@ Zusätzlich die Seite **„Status & Fehler“**: Warteschlange, laufender Job, F
 | Out-of-Memory bei großen PDFs | Unterprozess mit Speicherlimit, Seitenlimit, Fallback pymupdf4llm, zram |
 | Gescannte PDFs ohne Text | automatische OCR (Tesseract), große Scans in Nachtfenster verschieben |
 | Falsche LLM-Kategorien | nur Vorschläge, feste Kategorienliste, Bestätigung durch Benutzer, Few-Shot aus Korrekturen |
-| Google Drive / Internet nicht erreichbar, Token abgelaufen | Health-Check, Benachrichtigung; DMS arbeitet mit dem lokalen Spiegel weiter; Sync pausiert statt Löschungen zu melden |
-| Massenlöschung durch fehlerhaften Sync | `--max-delete`-Grenze, Lauf wird angehalten + Benachrichtigung |
+| iCloud / Internet nicht erreichbar, Anmeldung abgelaufen, Apple ändert Schnittstelle | Health-Check, Benachrichtigung; DMS arbeitet mit dem lokalen Spiegel weiter; Sync pausiert statt Löschungen zu melden |
+| Massenlöschung durch fehlerhaften Sync (z. B. leere Liste bei abgelaufener Anmeldung) | `--max-delete`-Grenze, Lauf wird angehalten + Benachrichtigung |
 | Datenschutz | vollständig lokal, keine Cloud-API, Web-App nur im LAN, optional Login |
 | Lange Erstindexierung | Zeitfenster, Priorisierung (neueste Dokumente zuerst) |
 
