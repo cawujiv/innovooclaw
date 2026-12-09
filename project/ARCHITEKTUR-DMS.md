@@ -1,7 +1,8 @@
 # Architekturplan: Schlankes Dokumentenmanagementsystem (DMS) mit Docling + Mini-LLM
 
 **Zielplattform:** Linux Mint, 4 GB RAM, lokaler Betrieb (keine Cloud)
-**Stand:** 09.12.2026
+**Stand:** 09.12.2026 (v1.1: ergänzt um Einbindung in das KaaS-Konzept „Team P“, siehe Kapitel 10)
+**Quellen:** eigene Anforderungen · „Team P KaaS – Konzeptübersicht 1.0“ (26.03.2026) · „Wissens-as-a-Service (KaaS) – Architektur für kommerzielles LLM-Produkt“
 
 ---
 
@@ -131,8 +132,13 @@ Jeder Datensatz enthält:
 ### 4.5 Datenhaltung (SQLite, eine Datei)
 ```
 documents   (id, sha256, source_path, title, doc_type, doc_date, sender,
-             summary, category_id, status, version, created_at, updated_at)
-chunks      (id, doc_id, ord, page, heading_path, text)
+             summary, category_id, status, version, created_at, updated_at,
+             kaas_release BOOLEAN)                    -- für KaaS freigegeben (Kap. 10)
+chunks      (id, doc_id, ord, page, heading_path, text,
+             content_type,  -- framework | case_study | exercise | sonstiges
+             target_role,   -- C-Level | B-Level | alle
+             difficulty,    -- einsteiger | fortgeschritten | experte
+             flagged)       -- zu kurz / ohne Kontext (Qualitätskontrolle)
 chunks_fts  FTS5 (text, title, tags)  tokenize='unicode61 remove_diacritics 2'
 chunk_vec   sqlite-vec (embedding float[384])
 categories  (id, name, parent_id, description)        -- Baumstruktur
@@ -155,6 +161,7 @@ Backup: nächtlich `sqlite3 .backup` + Markdown-Cache per `rsync` auf die NAS.
 |---|---|
 | **Quellen** | Ablagepfad(e), Include/Exclude-Muster, Scan-Intervall, max. Dateigröße |
 | **Konvertierung** | OCR an/aus, OCR-Sprache (deu/eng), Tabellenerkennung an/aus, max. Seiten, Timeout je Dokument |
+| **Chunking** | Chunk-Größe (256/512/1024 Tokens), Überlappung, Mindestlänge (kürzere werden markiert), Trennung an Überschriften an/aus |
 | **KI** | Modell-Datei, Kontextlänge, Temperatur, Kategorienliste, Zusammenfassung an/aus, Auto-Übernahme ab Konfidenz X |
 | **Zeitplan** | Verarbeitungsfenster (z. B. 19:00–07:00), max. Dokumente pro Lauf, Pause bei Benutzeraktivität |
 | **Benachrichtigung** | Kanäle (E-Mail/SMTP, ntfy-Push, Desktop), Ereignisse (Fehler, Lauf beendet, Original fehlt, Speicher knapp), Tageszusammenfassung |
@@ -232,3 +239,82 @@ Zusätzlich die Seite **„Status & Fehler“**: Warteschlange, laufender Job, F
 3. **Strikt sequenzielle Verarbeitung** in einem Nachtfenster, damit 4 GB reichen. Am Tag laufen nur Suche und Oberfläche.
 4. **Linux Mint Xfce + zram** verwenden und **RAM auf 8 GB aufrüsten**. Das ist die mit Abstand wirksamste Einzelmaßnahme.
 5. **Mit Phase 1 starten** (Volltextsuche über den Altbestand). Das liefert nach ca. 2 Wochen echten Nutzen. Die KI-Funktionen kommen in Phase 3 hinzu.
+
+---
+
+## 10. Einbindung in das KaaS-Konzept „Team P“
+
+Die beiden beigefügten Dokumente beschreiben, was **mit** dem aufbereiteten Wissen geschehen soll:
+- **„Team P KaaS – Konzeptübersicht“**: Coaching-Wissen wird erfasst, für jeden Klienten passende Methoden gefunden und daraus ein Trainingsplan-Entwurf erzeugt. Der Coach gibt ihn frei.
+- **„Wissens-as-a-Service“**: Das Fachwissen wird als Produkt vermarktet. Kunden betreiben eine lokale LLM-Instanz und erhalten Wissens-Updates zentral per Push.
+
+Das hier geplante DMS ist in beiden Konzepten die **Wissensquelle**: die *Coach Layer* plus *Knowledge Layer* bei Team P und der *lokale Rechner des Wissens-Providers* (Content Management + Build-Pipeline) im KaaS-Modell.
+
+### 10.1 Zuordnung der Schichten
+
+| Schicht (Team P) | Aufgabe | Wo umgesetzt |
+|---|---|---|
+| Coach Layer | Materialien hochladen und einlesen | **DMS**: Scanner + Docling (Kap. 4.1–4.2) |
+| Knowledge Layer | Chunking, Embeddings, Metadaten, semantische Suche | **DMS**: SQLite + sqlite-vec, Export nach Qdrant (Kap. 10.4) |
+| Intelligence Layer | Klientenprofil (Mem0) + Wissen → Trainingsplan (Claude) | **KaaS-Server**, nicht auf dem 4-GB-Rechner |
+| Orchestration Layer | Workflow-Steuerung (LangGraph), Fallback-Suche, Quality Gate | KaaS-Server |
+| Delivery Layer | Coach-Dashboard, Freigabe, Versand (Composio: E-Mail, Slack, Kalender) | KaaS-Server |
+
+**Grundsatz:** Auf dem 4-GB-Rechner laufen nur Erfassung, Aufbereitung, Pflege und Suche. Klientenprofile, Planerstellung und Auslieferung laufen auf einem eigenen Server (Team P: „lokaler/VPS-Server, ca. 50–100 €/Monat“). Das hält den kleinen Rechner stabil und trennt Wissensdaten von personenbezogenen Klientendaten.
+
+### 10.2 Erweiterungen am DMS aus den Konzepten
+
+1. **Fachliches Metadaten-Schema** je Chunk (bereits in Kap. 4.5 ergänzt): `content_type` (Framework, Fallstudie, Übung), `target_role` (C-Level, B-Level), `difficulty`. Der Mini-LLM schlägt die Werte **mit Konfidenzwert** vor. Pflichtfelder müssen vor der Freigabe gesetzt sein.
+2. **Chunk-Vorschau und Qualitätskontrolle** (aus dem Coach-Onboarding-Konzept):
+   - Chunk-Karten mit markierter Überlappung,
+   - Chunk-Größe und Überlappung per Regler,
+   - problematische Chunks markieren oder entfernen,
+   - Sammelbearbeitung der Metadaten für mehrere Chunks.
+3. **Test-Abfrage und Lücken-Detektor:** Freitextsuche mit den Top-3-Treffern und Ähnlichkeitswerten. Zusätzlich eine Themenliste mit Ampel (gut / schwach / nicht abgedeckt), damit sichtbar wird, wo Material fehlt.
+4. **Quellenangabe zu 100 %:** Jeder Treffer trägt `doc_id · chunk_id · Seite`. Das entspricht der Team-P-Anforderung „Diese Methode stammt aus Dokument XY, Seite 23“ und ist zugleich der Rückweg zum Original (Kap. 4.4).
+5. **Freigabe für KaaS:** Pro Dokument das Merkmal `kaas_release`. Nur freigegebene Dokumente werden exportiert. So entscheidet der Wissens-Eigentümer, welche Materialien das System nutzen darf (Team P: „Sie entscheiden, welche Materialien das System nutzen darf“).
+6. **Versionierte Wissens-Releases:** Ein Export-Lauf erzeugt ein Paket mit Version (Datum), SHA-256-Prüfsumme und nur den Änderungen (neu / geändert / gelöscht). Das passt direkt zur Update-API des KaaS-Konzepts (`POST /api/v1/knowledge/update`).
+
+### 10.3 Datenfluss DMS → KaaS
+
+```
+ Zentrale Ablage ─► DMS (4 GB, lokal)                    KaaS-Server / Kunden-Instanzen
+                    Docling → Chunks → Metadaten
+                    → Embeddings (e5-small)
+                    → Prüfung & Freigabe (Mensch)
+                    → Release-Paket (Version, SHA-256,  ──HTTPS/TLS──►  Sync-API ─► Qdrant (zentral)
+                      nur freigegebene Chunks)                              │
+                                                                            ▼
+                                                         Kunden-Sync-Agent ─► lokale Vektor-DB + LLM
+                                                         Team-P-Agent ─► Mem0 + Claude ─► Coach-Freigabe ─► Klient
+```
+
+Auslösung: manuell per Knopf „Release erstellen“ in der Einstellungsmaske, oder zeitgesteuert nach dem nächtlichen Verarbeitungslauf. Ergebnis und Fehler laufen über den vorhandenen Notifier (Kap. 4.8).
+
+### 10.4 Technische Abstimmung – wichtige Hinweise
+
+| Punkt | Hinweis | Empfehlung |
+|---|---|---|
+| **Gleiches Embedding-Modell überall** | Vektoren sind nur mit dem Modell vergleichbar, das sie erzeugt hat. Die Suchanfrage beim Kunden muss mit **demselben** Modell eingebettet werden. Die Konzepte nennen unterschiedliche Modelle (OpenAI, Cohere, Nomic, Ollama). | Ein Modell festlegen und im Release-Paket mitschreiben (Name + Version + Dimension). Empfehlung: `multilingual-e5-small` (lokal, deutschfähig, auch beim Kunden ohne GPU lauffähig). Wechsel = vollständige Neuberechnung. |
+| **„Nur Vektoren, kein Original“** | Das KaaS-Konzept speichert beim Kunden neben dem Vektor auch den **Chunk-Text** (sonst kann das LLM nicht antworten). Es wird also lesbarer Wissenstext übertragen, nicht nur „Zahlen-Arrays“. Zudem lassen sich Embeddings teilweise in Text zurückrechnen. | Aussage in Kundenunterlagen korrigieren: „Originaldateien verlassen den Rechner nie. Übertragen werden freigegebene Textabschnitte und deren Vektoren, verschlüsselt.“ Verschlüsselung (TLS + AES-256 at rest) wie im Konzept beibehalten. |
+| **Original wieder aufrufbar** vs. „Original verworfen“ | Im Klientenportal-Konzept werden **Klienten-Uploads** nach der Verarbeitung verworfen. Das ist richtig für Klientendaten (Datenschutz). | Zwei getrennte Regeln: **Wissensdokumente** bleiben als Original in der Ablage und sind über Pfad + Hash aufrufbar. **Klientendokumente** (CV usw.) werden nie im DMS abgelegt, sondern nur transient auf dem KaaS-Server verarbeitet. |
+| **Vektor-DB** | Konzepte: Qdrant (zentral), ChromaDB/Qdrant (Kunde). DMS: sqlite-vec. | Lokal sqlite-vec behalten (RAM). Exporter schreibt im Qdrant-Format (Collection `coaching_methods`, `case_studies`, `exercises` bzw. Payload-Feld `content_type`). |
+| **Claude API** | Team P nutzt Claude für die Planerstellung. Laut Konzept nur mit anonymisierten Anfragen. | Bleibt auf dem KaaS-Server. Das DMS sendet nichts an externe Dienste. Das Mini-LLM im DMS dient nur der Metadaten-Vorbereitung. |
+| **Composio / WhatsApp / Slack** | Auslieferungskanäle von Team P | Nicht Teil des DMS. Der DMS-Notifier (E-Mail/ntfy) bleibt für Betriebsmeldungen. |
+
+### 10.5 Ergänzung des Umsetzungsplans
+
+| Phase | Inhalt | Bezug |
+|---|---|---|
+| **5 – KaaS-Anbindung** | Metadaten-Schema (content_type, target_role, difficulty), Chunk-Vorschau, Lücken-Detektor, `kaas_release`, versionierter Release-Export mit Prüfsumme, Push an Sync-API | Team-P-Phase 1 „Knowledge Base“ / KaaS-Woche 1 |
+| **6 – Betrieb im Verbund** | Rückmeldung aus dem Coach-Review (welche Quellen wurden genutzt oder verworfen) zurück ins DMS → Qualitätswerte je Chunk | Team P „System lernt aus Korrekturen“ |
+
+Die Team-P-Erfolgskriterien lassen sich direkt als Abnahmetest für das DMS übernehmen:
+- Die Test-Abfrage „CEO Empathie“ liefert relevante Methoden aus den eigenen Dokumenten, mit Quelle und Seite.
+- Für 5–10 Kerndokumente (50–100 Seiten) sind Aufbereitung, Metadaten-Prüfung und Release in einem Arbeitstag möglich.
+
+### 10.6 Ergänzte Empfehlung
+
+6. **Das DMS als „Wissens-Werkbank“ für Team P/KaaS auslegen:** erfassen, aufbereiten, prüfen, freigeben, versioniert ausliefern. Die rechenintensiven und personenbezogenen Teile (Klientenprofile, Claude, Workflow, Auslieferung) gehören auf einen separaten Server, nicht auf den 4-GB-Rechner.
+7. **Vor dem Start festlegen:** ein gemeinsames Embedding-Modell für DMS, zentrale Qdrant-Instanz und Kunden-Instanzen, sowie das Metadaten-Schema. Beides nachträglich zu ändern bedeutet eine komplette Neuindexierung bei allen Kunden.
+8. **Datenschutz-Aussage präzisieren:** Originale bleiben beim Wissens-Eigentümer. Übertragen werden nur freigegebene Textabschnitte samt Vektoren. Klientendaten berühren das DMS nicht.
