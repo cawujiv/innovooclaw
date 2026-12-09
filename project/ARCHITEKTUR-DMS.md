@@ -1,7 +1,7 @@
 # Architekturplan: Schlankes Dokumentenmanagementsystem (DMS) mit Docling + Mini-LLM
 
-**Zielplattform:** Linux Mint, 4 GB RAM, lokaler Betrieb (keine Cloud)
-**Stand:** 09.12.2026 (v1.1: ergänzt um Einbindung in das KaaS-Konzept „Team P“, siehe Kapitel 10)
+**Zielplattform:** Linux Mint 22.3, 8 GB RAM, lokaler Betrieb (keine Cloud)
+**Stand:** 09.12.2026 (v1.1: ergänzt um Einbindung in das KaaS-Konzept „Team P“, siehe Kapitel 10 · v1.2: Zielrechner 8 GB / Linux Mint 22.3)
 **Quellen:** eigene Anforderungen · „Team P KaaS – Konzeptübersicht 1.0“ (26.03.2026) · „Wissens-as-a-Service (KaaS) – Architektur für kommerzielles LLM-Produkt“
 
 ---
@@ -19,27 +19,30 @@
 
 ---
 
-## 2. Kernaussage zur Hardware (4 GB RAM)
+## 2. Kernaussage zur Hardware (8 GB RAM, Linux Mint 22.3)
 
-4 GB sind **machbar, aber knapp**. Das Design folgt deshalb drei Regeln:
+**Zielrechner:** 8 GB RAM, Linux Mint 22.3 (Basis Ubuntu 24.04 LTS, Python 3.12, Kernel 6.x, Support bis 2029).
+Mit 8 GB ist die Architektur **komfortabel** betreibbar: OCR für Scans, Tabellenerkennung und ein 3B-Sprachmodell sind möglich. Es gelten weiterhin drei Regeln, damit der Rechner auch tagsüber reaktionsschnell bleibt:
 
-1. **Nie zwei schwere Komponenten gleichzeitig im RAM.** Docling, Embedding-Modell und LLM laufen nacheinander (Batch-Phasen), nicht parallel.
-2. **Keine Server-Schwergewichte.** Kein Elasticsearch, kein PostgreSQL, kein Redis, kein Java (Tika). Stattdessen **SQLite** (FTS5 + sqlite-vec) – eine Datei, praktisch kein RAM-Overhead.
-3. **Der Abfragebetrieb (Suche) ist leicht**, die Indexierung ist schwer. Die Indexierung läuft nachts/in Leerlaufzeiten.
+1. **Höchstens eine schwere KI-Komponente gleichzeitig.** Docling-PDF/OCR und das Sprachmodell laufen nicht parallel. Das Embedding-Modell (klein) darf parallel geladen bleiben.
+2. **Keine Server-Schwergewichte.** Kein Elasticsearch, kein PostgreSQL, kein Redis, kein Java (Tika). Stattdessen **SQLite** (FTS5 + sqlite-vec): eine Datei, praktisch kein RAM-Overhead.
+3. **Indexierung bevorzugt in Leerlaufzeiten.** Die Suche ist leicht, die Erstindexierung ist schwer. Laufende Deltas (wenige neue Dokumente) dürfen auch tagsüber verarbeitet werden.
 
 ### RAM-Budget (Richtwerte)
 
 | Komponente | RAM | Wann aktiv |
 |---|---|---|
-| Linux Mint **Xfce** (statt Cinnamon) | ~0,8–1,0 GB | immer |
+| Linux Mint 22.3 **Cinnamon** (Standard-Edition, Xfce spart ~0,3 GB) | ~1,2–1,5 GB | immer |
 | Web-App (FastAPI) + SQLite | ~0,15 GB | immer |
+| Embedding-Modell (multilingual-e5-small, ONNX/CPU) | ~0,3–0,5 GB | dauerhaft geladen (Suche + Indexierung) |
 | Docling – DOCX | ~0,2 GB | Phase 1 |
-| Docling – PDF mit Layout-Modell, ohne OCR | ~1,2–1,8 GB | Phase 1 |
-| Embedding-Modell (multilingual-e5-small, ONNX/CPU) | ~0,3–0,5 GB | Phase 2 + bei jeder Suche (klein) |
-| Mini-LLM Qwen2.5-1.5B-Instruct Q4_K_M (llama.cpp) | ~1,2–1,5 GB | Phase 3 |
-| **zram-Swap** (2 GB komprimiert) | Puffer | Absicherung |
+| Docling – PDF mit Layout- und Tabellenmodell | ~1,5–2,5 GB | Phase 1 |
+| Docling – PDF mit OCR (Tesseract) | +0,3–0,8 GB | Phase 1, nur Scans |
+| Sprachmodell **Qwen2.5-3B-Instruct Q4_K_M** (llama.cpp, 4k Kontext) | ~2,3–2,8 GB | Phase 3 |
+| **zram-Swap** (4 GB komprimiert) | Puffer | Absicherung |
+| **Spitzenlast** (System + App + Embeddings + Sprachmodell) | **~4,5–5,5 GB** | Reserve ~2,5 GB |
 
-➡ **Starke Empfehlung:** RAM auf **8 GB** aufrüsten (Kosten ca. 20–40 €). Das halbiert die Verarbeitungszeit, ermöglicht OCR für gescannte PDFs und ein 3B-Modell. Die Architektur funktioniert aber auch mit 4 GB.
+➡ Für Arbeitsplatznutzung parallel (Browser, Office) bleibt genug Reserve. Wer den Rechner als reinen Server betreibt, kann statt Qwen2.5-3B auch ein 7B-Modell in Q4 (~5 GB) testen. Dann aber nur nachts und ohne parallele Docling-Läufe.
 
 ---
 
@@ -99,8 +102,8 @@
 - **`.doc`** (altes Word) → wird von Docling **nicht** unterstützt → vorher `soffice --headless --convert-to docx` in temporäres Verzeichnis.
 - **`.pdf`** → Docling PDF-Pipeline mit:
   - `do_ocr = False` standardmäßig (PDFs mit Textlayer),
-  - automatische Erkennung „kein Textlayer“ → Dokument in Warteschlange **„OCR erforderlich“**; OCR mit **Tesseract** (deutlich sparsamer als EasyOCR), nur wenn in Einstellungen aktiviert,
-  - `do_table_structure` konfigurierbar (kostet RAM/Zeit),
+  - automatische Erkennung „kein Textlayer“ → OCR mit **Tesseract** (`tesseract-ocr-deu` aus den Mint-Paketquellen), standardmäßig **aktiv**; EasyOCR ist mit 8 GB möglich, aber langsamer auf CPU,
+  - `do_table_structure` standardmäßig **aktiv** (mit 8 GB unkritisch, abschaltbar),
   - Seitenlimit pro Dokument und Timeout (Schutz vor Riesen-PDFs).
 - **Fallback** bei Docling-Fehler/Out-of-Memory: `pymupdf4llm` (sehr leicht) → Markdown in geringerer Qualität, Dokument wird als „Fallback“ markiert.
 - Jede Konvertierung in **separatem Unterprozess** mit Speicherlimit (`ulimit`/`resource.setrlimit`) → ein Absturz reißt nicht den Worker mit.
@@ -116,9 +119,9 @@ Ein Mini-LLM ist **nicht** der Ort, an dem Dokumente „gespeichert“ werden. E
 | Optional: Frage an Dokumente („Wann lief der Vertrag X aus?“) mit Quellenangabe | RAG: Suche → Top-3-Chunks → Mini-LLM → Antwort + Link zum Original |
 
 - **Runtime:** `llama.cpp` (`llama-server`), CPU, startet nur in Phase 3 und wird danach beendet (oder `--mlock` aus, Idle-Timeout).
-- **Modell-Empfehlung 4 GB:** `Qwen2.5-1.5B-Instruct` **Q4_K_M** (~1 GB Datei), gute Deutsch-Leistung für Klassifikation/Extraktion.
-  Alternative bei 8 GB: `Qwen2.5-3B-Instruct` oder `Llama-3.2-3B-Instruct` Q4.
-- Eingabe ans LLM: nur die **ersten ~1.500 Tokens** + Dateiname + Ordnerpfad (Ordnerstruktur enthält oft schon Kategorie-Information) → schnell und speicherschonend.
+- **Modell-Empfehlung 8 GB:** `Qwen2.5-3B-Instruct` **Q4_K_M** (~2 GB Datei), deutlich bessere Deutsch-Qualität für Klassifikation, Extraktion und Zusammenfassung als 1.5B.
+  Alternativen: `Llama-3.2-3B-Instruct` Q4; für schnelle Massenläufe `Qwen2.5-1.5B-Instruct` Q4 (~1 GB).
+- Eingabe ans LLM: die **ersten ~3.000 Tokens** + Dateiname + Ordnerpfad (Ordnerstruktur enthält oft schon Kategorie-Information) → schnell und speicherschonend.
 - LLM-Ergebnisse sind **Vorschläge** (Status „vorgeschlagen“), die in der App bestätigt oder korrigiert werden können. Korrekturen fließen als Few-Shot-Beispiele in künftige Prompts.
 
 ### 4.4 Rückverknüpfung zum Original (A4)
@@ -181,11 +184,11 @@ Zusätzlich die Seite **„Status & Fehler“**: Warteschlange, laufender Job, F
 
 | Schicht | Wahl | Begründung |
 |---|---|---|
-| OS | Linux Mint **Xfce** Edition, zram aktiv | spart ~300–400 MB ggü. Cinnamon |
-| Sprache | Python 3.11+ | Docling, llama-cpp, ONNX nativ |
-| Konvertierung | Docling, LibreOffice headless (nur .doc), pymupdf4llm (Fallback), Tesseract (optional) | |
+| OS | Linux Mint 22.3 (Cinnamon oder Xfce), zram aktiv (`zram-tools`) | LTS-Basis Ubuntu 24.04, Support bis 2029 |
+| Sprache | Python 3.12 (Systemversion) in eigenem **venv** unter `/opt/dms` | Systempython ist per PEP 668 gesperrt, daher kein `pip install` global |
+| Konvertierung | Docling, LibreOffice headless (nur .doc), pymupdf4llm (Fallback), Tesseract (`tesseract-ocr-deu`) | |
 | Embeddings | multilingual-e5-small via `fastembed`/ONNX Runtime | ohne PyTorch zur Laufzeit, klein, deutschfähig |
-| LLM | llama.cpp `llama-server` + Qwen2.5-1.5B-Instruct Q4_K_M | CPU-tauglich, JSON-Grammatik |
+| LLM | llama.cpp `llama-server` + Qwen2.5-3B-Instruct Q4_K_M | CPU-tauglich, JSON-Grammatik |
 | DB / Suche | SQLite + FTS5 + sqlite-vec | 0 Zusatzdienste |
 | Web | FastAPI + Jinja2 + HTMX + Pico.css | kein Node-Build, minimaler RAM |
 | Jobs | eigener Worker mit SQLite-Jobtabelle, systemd-Services/-Timer | kein Redis/Celery |
@@ -198,9 +201,9 @@ Zusätzlich die Seite **„Status & Fehler“**: Warteschlange, laufender Job, F
 
 | Option | Pro | Contra | Urteil |
 |---|---|---|---|
-| **Paperless-ngx** (+ paperless-ai) | fertiges, ausgereiftes DMS, gute UI | übernimmt/verschiebt Dateien in eigenes Archiv (nicht „Ablage nur lesen“), Office-Dateien brauchen Tika + Gotenberg (Java, RAM-hungrig), Redis nötig, kein Docling | auf 4 GB mit Office-Altbestand zu schwer, passt nicht zur Anforderung |
-| **Elasticsearch/OpenSearch + Ollama** | mächtige Suche | allein ES braucht ≥ 2 GB Heap | ungeeignet für 4 GB |
-| **Meilisearch** statt FTS5 | sehr gute Tippfehler-Toleranz | zusätzlicher Dienst, ~200–500 MB | optional ab 8 GB |
+| **Paperless-ngx** (+ paperless-ai) | fertiges, ausgereiftes DMS, gute UI | übernimmt/verschiebt Dateien in eigenes Archiv (nicht „Ablage nur lesen“), Office-Dateien brauchen Tika + Gotenberg (Java, RAM-hungrig), Redis nötig, kein Docling | auch mit 8 GB lauffähig, passt aber nicht zur Anforderung (Ablage nur lesen, Docling, eigene Pipeline) |
+| **Elasticsearch/OpenSearch + Ollama** | mächtige Suche | allein ES braucht ≥ 2 GB Heap | auf 8 GB möglich, aber unverhältnismäßig |
+| **Meilisearch** statt FTS5 | sehr gute Tippfehler-Toleranz | zusätzlicher Dienst, ~200–500 MB | **sinnvolle Option** bei 8 GB, falls Tippfehler-Toleranz wichtig ist |
 | **Ollama** statt llama.cpp | bequemer | eigener Daemon, etwas mehr Overhead | gleichwertig, llama.cpp schlanker |
 | **Eigenentwicklung (dieser Plan)** | exakt passend, minimaler RAM, Originale unangetastet | Entwicklungsaufwand | ✅ **Empfehlung** |
 
@@ -215,7 +218,7 @@ Zusätzlich die Seite **„Status & Fehler“**: Warteschlange, laufender Job, F
 | **3 – KI** | Embeddings + Hybrid-Suche, Mini-LLM für Kategorie/Tags/Zusammenfassung, Bestätigungs-Workflow | semantische Suche, Auto-Kategorisierung | 1–2 Wochen |
 | **4 – Ausbau** | OCR-Pfad, RAG-Fragefunktion mit Quellen, Versionierung, Benutzer-Login | Komfort | nach Bedarf |
 
-**Pilot vorab (1–2 Tage):** 200 repräsentative Dokumente (inkl. schlechter Scans) durch Docling schicken, RAM und Dauer messen. Erwartung auf 4 GB/älterer CPU: DOCX < 1 s, PDF mit Textlayer ca. 1–3 s pro Seite, LLM-Metadaten ~10–30 s/Dokument. Für 10.000 Dokumente → Erstindexierung über einige Nächte; danach nur Deltas.
+**Pilot vorab (1–2 Tage):** 200 repräsentative Dokumente (inkl. schlechter Scans) durch Docling schicken, RAM und Dauer messen. Erwartung auf 8 GB / aktueller Mittelklasse-CPU: DOCX < 1 s, PDF mit Textlayer ca. 1–2 s pro Seite, Scan-PDF mit OCR ca. 3–6 s pro Seite, LLM-Metadaten (3B) ~15–40 s/Dokument. Für 10.000 Dokumente → Erstindexierung über einige Nächte bzw. ein Wochenende; danach nur Deltas.
 
 ---
 
@@ -224,7 +227,7 @@ Zusätzlich die Seite **„Status & Fehler“**: Warteschlange, laufender Job, F
 | Risiko | Gegenmaßnahme |
 |---|---|
 | Out-of-Memory bei großen PDFs | Unterprozess mit Speicherlimit, Seitenlimit, Fallback pymupdf4llm, zram |
-| Gescannte PDFs ohne Text | Erkennung + separate OCR-Warteschlange (Tesseract), nachts |
+| Gescannte PDFs ohne Text | automatische OCR (Tesseract), große Scans in Nachtfenster verschieben |
 | Falsche LLM-Kategorien | nur Vorschläge, feste Kategorienliste, Bestätigung durch Benutzer, Few-Shot aus Korrekturen |
 | Netzlaufwerk nicht erreichbar | Health-Check, Benachrichtigung, Scan pausiert statt Löschungen zu melden |
 | Datenschutz | vollständig lokal, keine Cloud-API, Web-App nur im LAN, optional Login |
@@ -235,9 +238,9 @@ Zusätzlich die Seite **„Status & Fehler“**: Warteschlange, laufender Job, F
 ## 9. Empfehlung
 
 1. **Eigenentwicklung als schlanke Python-Anwendung** nach diesem Plan: Docling → Markdown → SQLite (FTS5 + sqlite-vec) → FastAPI/HTMX-Oberfläche. Originale bleiben read-only in der zentralen Ablage und sind über Pfad + Hash jederzeit eindeutig aufrufbar.
-2. **Mini-LLM gezielt einsetzen:** Embedding-Modell (multilingual-e5-small) für die semantische Suche, Qwen2.5-1.5B (Q4) nur für Kategorisierung und Metadaten. Das LLM „speichert“ keine Dokumente; die Wiederauffindbarkeit kommt aus dem Index.
-3. **Strikt sequenzielle Verarbeitung** in einem Nachtfenster, damit 4 GB reichen. Am Tag laufen nur Suche und Oberfläche.
-4. **Linux Mint Xfce + zram** verwenden und **RAM auf 8 GB aufrüsten**. Das ist die mit Abstand wirksamste Einzelmaßnahme.
+2. **Mini-LLM gezielt einsetzen:** Embedding-Modell (multilingual-e5-small) für die semantische Suche, Qwen2.5-3B (Q4) für Kategorisierung, Metadaten und Zusammenfassungen. Das LLM „speichert“ keine Dokumente; die Wiederauffindbarkeit kommt aus dem Index.
+3. **Schwere Schritte nacheinander**, Erstindexierung nachts oder am Wochenende. Tagsüber laufen Suche, Oberfläche und kleine Deltas.
+4. **Linux Mint 22.3 mit 8 GB + zram**: OCR und Tabellenerkennung standardmäßig an, 3B-Sprachmodell. Installation in einem Python-venv, Dienste als systemd-Units.
 5. **Mit Phase 1 starten** (Volltextsuche über den Altbestand). Das liefert nach ca. 2 Wochen echten Nutzen. Die KI-Funktionen kommen in Phase 3 hinzu.
 
 ---
@@ -256,11 +259,11 @@ Das hier geplante DMS ist in beiden Konzepten die **Wissensquelle**: die *Coach 
 |---|---|---|
 | Coach Layer | Materialien hochladen und einlesen | **DMS**: Scanner + Docling (Kap. 4.1–4.2) |
 | Knowledge Layer | Chunking, Embeddings, Metadaten, semantische Suche | **DMS**: SQLite + sqlite-vec, Export nach Qdrant (Kap. 10.4) |
-| Intelligence Layer | Klientenprofil (Mem0) + Wissen → Trainingsplan (Claude) | **KaaS-Server**, nicht auf dem 4-GB-Rechner |
+| Intelligence Layer | Klientenprofil (Mem0) + Wissen → Trainingsplan (Claude) | **KaaS-Server**, nicht auf dem DMS-Rechner |
 | Orchestration Layer | Workflow-Steuerung (LangGraph), Fallback-Suche, Quality Gate | KaaS-Server |
 | Delivery Layer | Coach-Dashboard, Freigabe, Versand (Composio: E-Mail, Slack, Kalender) | KaaS-Server |
 
-**Grundsatz:** Auf dem 4-GB-Rechner laufen nur Erfassung, Aufbereitung, Pflege und Suche. Klientenprofile, Planerstellung und Auslieferung laufen auf einem eigenen Server (Team P: „lokaler/VPS-Server, ca. 50–100 €/Monat“). Das hält den kleinen Rechner stabil und trennt Wissensdaten von personenbezogenen Klientendaten.
+**Grundsatz:** Auf dem DMS-Rechner (8 GB) laufen nur Erfassung, Aufbereitung, Pflege und Suche. Klientenprofile, Planerstellung und Auslieferung laufen auf einem eigenen Server (Team P: „lokaler/VPS-Server, ca. 50–100 €/Monat“). Das hält den DMS-Rechner stabil und trennt Wissensdaten von personenbezogenen Klientendaten.
 
 ### 10.2 Erweiterungen am DMS aus den Konzepten
 
@@ -278,7 +281,7 @@ Das hier geplante DMS ist in beiden Konzepten die **Wissensquelle**: die *Coach 
 ### 10.3 Datenfluss DMS → KaaS
 
 ```
- Zentrale Ablage ─► DMS (4 GB, lokal)                    KaaS-Server / Kunden-Instanzen
+ Zentrale Ablage ─► DMS (8 GB, lokal)                    KaaS-Server / Kunden-Instanzen
                     Docling → Chunks → Metadaten
                     → Embeddings (e5-small)
                     → Prüfung & Freigabe (Mensch)
@@ -315,6 +318,6 @@ Die Team-P-Erfolgskriterien lassen sich direkt als Abnahmetest für das DMS übe
 
 ### 10.6 Ergänzte Empfehlung
 
-6. **Das DMS als „Wissens-Werkbank“ für Team P/KaaS auslegen:** erfassen, aufbereiten, prüfen, freigeben, versioniert ausliefern. Die rechenintensiven und personenbezogenen Teile (Klientenprofile, Claude, Workflow, Auslieferung) gehören auf einen separaten Server, nicht auf den 4-GB-Rechner.
+6. **Das DMS als „Wissens-Werkbank“ für Team P/KaaS auslegen:** erfassen, aufbereiten, prüfen, freigeben, versioniert ausliefern. Die rechenintensiven und personenbezogenen Teile (Klientenprofile, Claude, Workflow, Auslieferung) gehören auf einen separaten Server, nicht auf den DMS-Rechner.
 7. **Vor dem Start festlegen:** ein gemeinsames Embedding-Modell für DMS, zentrale Qdrant-Instanz und Kunden-Instanzen, sowie das Metadaten-Schema. Beides nachträglich zu ändern bedeutet eine komplette Neuindexierung bei allen Kunden.
 8. **Datenschutz-Aussage präzisieren:** Originale bleiben beim Wissens-Eigentümer. Übertragen werden nur freigegebene Textabschnitte samt Vektoren. Klientendaten berühren das DMS nicht.
